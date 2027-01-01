@@ -1,111 +1,52 @@
-# ================================
-# Imports and Data Preparation
-# ================================
+"""Check a URL from the command line, or serve the model over HTTP.
 
-import pandas as pd
-import numpy as np
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix
-import pickle  # To save the model
-from flask import Flask, request, jsonify  # Flask for API deployment
+python app.py <url>     check one URL
+python app.py           start the API: POST /predict {"url": "..."}
+"""
 import sys
-import re
+from pathlib import Path
 
-# ================================
-# Data Collection and Sanitation
-# ================================
+import joblib
+import pandas as pd
+from flask import Flask, jsonify, request
 
-# Load the dataset
-df = pd.read_csv('dataset_full.csv')
+from features import FEATURES, extract
 
-# Separate features and labels
-X = df.iloc[:, :-1]  # All columns except the last one
-y = df.iloc[:, -1]  # The last column as the target
-
-# Split the data into training and testing sets
-X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
-
-# ================================
-# Model Training
-# ================================
-
-# Train the Random Forest model
-model = RandomForestClassifier(random_state=42)
-model.fit(X_train, y_train)
-
-# Evaluate the model on the test set
-y_pred = model.predict(X_test)
-
-accuracy = accuracy_score(y_test, y_pred)
-precision = precision_score(y_test, y_pred)
-recall = recall_score(y_test, y_pred)
-f1 = f1_score(y_test, y_pred)
-
-# Print metrics
-print("Presnosť:", accuracy)
-print("Precíznosť:", precision)
-print("Citlivosť:", recall)
-print("F1 skóre:", f1)
-print("Matrica zámien:\n", confusion_matrix(y_test, y_pred))
-
-# Save the trained model
-with open('phishing_model.pkl', 'wb') as file:
-    pickle.dump(model, file)
-
-# ================================
-# Flask API for Deployment
-# ================================
-
-# Load the trained model
-with open('phishing_model.pkl', 'rb') as file:
-    loaded_model = pickle.load(file)
-
-# Create Flask application
+MODEL = Path(__file__).with_name("phishing_model.pkl")
 app = Flask(__name__)
+_model = None
 
 
-# Define the prediction endpoint
-@app.route('/predict', methods=['POST'])
+def phishing_score(url):
+    """Share of the forest's vote for phishing, from 0 to 1."""
+    global _model
+    row = pd.DataFrame([extract(url)])[FEATURES]
+    if _model is None:
+        if not MODEL.exists():
+            raise FileNotFoundError("No trained model yet. Run: python train.py")
+        _model = joblib.load(MODEL)
+    return float(_model.predict_proba(row)[0][1])
+
+
+@app.route("/predict", methods=["POST"])
 def predict():
-    data = request.get_json()
-    features = pd.DataFrame([data])  # Expecting data as a dictionary of feature values
-    prediction = loaded_model.predict(features)[0]
-    return jsonify({"is_phishing": bool(prediction)})
-
-
-def extract_url_features(url):
-    return {
-        "url_length": len(url),
-        "num_special_chars": len(re.findall(r'[!@#$%^&*(),.?":{}|<>]', url)),
-        "has_https": 1 if url.startswith("https://") else 0,
-        "num_subdomains": url.count('.'),
-        "contains_login": 1 if 'login' in url.lower() else 0,
-        "contains_verify": 1 if 'verify' in url.lower() else 0,
-    }
+    data = request.get_json(silent=True)
+    url = data.get("url") if isinstance(data, dict) else None
+    if not isinstance(url, str):
+        return jsonify({"error": "Send JSON with a 'url' string."}), 400
+    try:
+        score = phishing_score(url)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    return jsonify({"is_phishing": score >= 0.5, "score": round(score, 3)})
 
 
 if __name__ == "__main__":
-    # Check if a URL is provided via the command line
-    if len(sys.argv) < 2:
-        print("Usage: python app.py <url>")
-        sys.exit(1)
-
-    # Read the URL from the command line
-    url = sys.argv[1]
-    print(f"Analyzing URL: {url}")
-
-    # Extract features from the URL
-    features = extract_url_features(url)
-    features_df = pd.DataFrame([features])
-
-    # Load the trained model (if not already loaded in the script)
-    with open('phishing_model.pkl', 'rb') as file:
-        loaded_model = pickle.load(file)
-
-    # Predict whether the URL is phishing or legitimate
-    prediction = loaded_model.predict(features_df)[0]
-    if prediction == 1:
-        print("The URL is classified as: PHISHING")
+    if len(sys.argv) > 1:
+        try:
+            result = phishing_score(sys.argv[1])
+        except (ValueError, FileNotFoundError) as error:
+            sys.exit(str(error))
+        print(f"{'PHISHING' if result >= 0.5 else 'LEGITIMATE'} (score {result:.2f})")
     else:
-        print("The URL is classified as: LEGITIMATE")
+        app.run()
